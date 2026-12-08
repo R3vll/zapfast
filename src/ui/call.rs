@@ -509,7 +509,18 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
     // library refuses to turn a group's voice call into one, so no button
     // offers it.
     let camera = call.group.is_none() || call.video;
-    let buttons = if camera { 4.0 } else { 3.0 };
+
+    // Sharing a screen is offered wherever the build can capture one, which is Windows only, and
+    // only once the call carries video: the screen rides the video stream.
+    let screen_available = call.video && crate::screen::available();
+
+    let buttons = if screen_available {
+        5.0
+    } else if camera {
+        4.0
+    } else {
+        3.0
+    };
     {
         ui.spacing_mut().item_spacing.x = CONTROL_GAP;
         let width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
@@ -572,6 +583,44 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
         };
         if control(ui, Icon::Volume2, fill, tint, &tip, live).clicked() {
             app.call_devices_open = !open;
+        }
+
+        // Sharing a screen: the same video stream as the camera, so the button swaps the camera
+        // input for a screen and back.
+        if screen_available {
+            let sharing = call
+                .camera
+                .as_deref()
+                .is_some_and(crate::screen::is_screen);
+            let (fill, tint) = if sharing {
+                (palette.text, palette.window)
+            } else {
+                (palette.surface_active, palette.text)
+            };
+            let tip = if sharing {
+                gettext(locale, "Stop sharing screen")
+            } else {
+                gettext(locale, "Share screen")
+            };
+            if control(ui, Icon::Screen, fill, tint, &tip, live).clicked() {
+                if sharing {
+                    // Back to a camera: the first one that is not a screen. With no camera at
+                    // all, the video stops instead of switching to another screen.
+                    let back = app
+                        .call_devices
+                        .cameras
+                        .iter()
+                        .find(|device| !crate::screen::is_screen(&device.id))
+                        .map(|device| device.id.clone());
+                    if back.is_some() {
+                        app.actions.push(Action::SetCallCameraDevice(back));
+                    } else {
+                        app.actions.push(Action::SetCallCamera(false));
+                    }
+                } else if let Some((id, _)) = crate::screen::sources().into_iter().next() {
+                    app.actions.push(Action::SetCallCameraDevice(Some(id)));
+                }
+            }
         }
 
         let tip = gettext(locale, "Hang up");

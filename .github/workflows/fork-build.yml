@@ -1,0 +1,41 @@
+name: Fork build (screen share)
+
+# Builds the screen-sharing fork's Windows executable.
+on:
+  workflow_dispatch:
+  push:
+    branches: [screen-share]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows exe
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      # Matches rust-toolchain.toml, so the build uses the compiler the
+      # repository pins.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: fork-windows
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Show what was built
+        run: |
+          Get-Item target\release\zapfast.exe | Format-List Name, Length, LastWriteTime
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zapfast-windows
+          path: target/release/zapfast.exe
+          if-no-files-found: error

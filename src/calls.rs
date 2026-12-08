@@ -454,11 +454,17 @@ fn audio_devices(found: Vec<(String, String)>) -> Vec<AudioDevice> {
         .collect()
 }
 
-/// Lists the cameras the platform reports, through the camera module.
+/// Lists the cameras the platform reports, through the camera module, then the screens that can be
+/// shared in their place (none outside Windows).
 fn cameras() -> Vec<CameraDevice> {
     crate::camera::cameras()
         .into_iter()
         .map(|(id, label)| CameraDevice { id, label })
+        .chain(
+            crate::screen::sources()
+                .into_iter()
+                .map(|(id, label)| CameraDevice { id, label }),
+        )
         .collect()
 }
 
@@ -977,13 +983,31 @@ impl VideoPipeline {
     }
 }
 
-/// Captures from the camera, encodes each frame to an Annex-B access unit, and feeds the preview.
+/// Captures from the camera or screen, encodes each frame to an Annex-B access unit, and feeds the preview.
 ///
 /// Runs on its own thread: the platforms' capture objects are not all `Send`, the camera read is
 /// blocking, and the `openh264` encoder is not shared. Everything it hands out goes through a
 /// bounded channel with `try_send`, so a stalled consumer drops a frame instead of stalling the
 /// camera.
 fn capture(
+    device: Option<String>,
+    ticks: async_channel::Sender<VideoTick>,
+    controls: CaptureControls<'_>,
+    ready: std::sync::mpsc::Sender<Result<(), String>>,
+) {
+    // A screen rides the same pipeline as a camera: its frames reach the encoder as the same
+    // YUV 4:2:0 planes, so only the source changes here.
+    let is_screen = device.as_deref().is_some_and(crate::screen::is_screen);
+
+    if is_screen {
+        capture_screen(device, ticks, controls, ready);
+    } else {
+        capture_camera(device, ticks, controls, ready);
+    }
+}
+
+/// Captures from a camera device.
+fn capture_camera(
     device: Option<String>,
     ticks: async_channel::Sender<VideoTick>,
     controls: CaptureControls<'_>,
@@ -1015,6 +1039,52 @@ fn capture(
     let _ = ready.send(Ok(()));
     capture_frames(&mut source, controls, &ticks, plan, encoder);
     source.stop();
+}
+
+/// Captures from a screen source.
+#[cfg(windows)]
+fn capture_screen(
+    device: Option<String>,
+    ticks: async_channel::Sender<VideoTick>,
+    controls: CaptureControls<'_>,
+    ready: std::sync::mpsc::Sender<Result<(), String>>,
+) {
+    let budget = (CAPTURE_LONG_SIDE, CAPTURE_SHORT_SIDE);
+    let mut source = match crate::screen::Source::open(device.as_deref(), budget, VIDEO_FPS) {
+        Ok(source) => source,
+        Err(error) => {
+            log::error!("[CALL] screen capture could not start: {error}");
+            let _ = ready.send(Err(error));
+            return;
+        }
+    };
+    let plan = SendPlan::new(source.size(), f64::from(source.fps()), controls.rate.load());
+    let encoder = match CameraEncoder::new(&plan) {
+        Ok(encoder) => encoder,
+        Err(error) => {
+            log::error!("[CALL] screen encoder could not start: {error}");
+            source.stop();
+            ticks.close();
+            let _ = ready.send(Err(format!("the screen encoder could not start: {error}")));
+            return;
+        }
+    };
+    // The screen capture and the encoder are both up: only now is a video call worth signaling.
+    let _ = ready.send(Ok(()));
+    capture_frames_screen(&mut source, controls, &ticks, plan, encoder);
+    source.stop();
+}
+
+/// Non-Windows stub for screen capture.
+#[cfg(not(windows))]
+fn capture_screen(
+    _device: Option<String>,
+    _ticks: async_channel::Sender<VideoTick>,
+    _controls: CaptureControls<'_>,
+    ready: std::sync::mpsc::Sender<Result<(), String>>,
+) {
+    log::error!("[CALL] screen capture is only available on Windows");
+    let _ = ready.send(Err("screen capture is only available on Windows".to_string()));
 }
 
 /// What the camera thread reads between frames.
@@ -1353,6 +1423,155 @@ fn capture_frames(
             (width, height),
             preview_size(plan.size),
             // Our own frames arrive upright from the camera: there is no rotation to undo.
+            0,
+        );
+        let _ = ticks.try_send(VideoTick::Local(Arc::new(image)));
+    }
+}
+
+/// Reads frames from a screen source until the call stops it, encoding and previewing the ones it sends.
+///
+/// Similar to `capture_frames` but reads from a `screen::Source` instead of `camera::Source`.
+fn capture_frames_screen(
+    source: &mut crate::screen::Source,
+    controls: CaptureControls<'_>,
+    ticks: &async_channel::Sender<VideoTick>,
+    mut plan: SendPlan,
+    mut encoder: CameraEncoder,
+) {
+    let mut bytes = vec![0u8; plan.frame_len()];
+    let line = controls.line;
+    let mut clock = FrameClock::new(line.origin, plan.sent_fps()).after(controls.carried_us);
+    let mut cadence = Cadence::new(plan.camera_fps);
+    let mut countdown = 0u32;
+    let mut resync = false;
+    let mut resynced_at: Option<Instant> = None;
+
+    log::info!(
+        "[CALL] screen enabled size={}x{} sending {}",
+        plan.full.0,
+        plan.full.1,
+        plan.describe()
+    );
+
+    loop {
+        if !controls.stopping.load(Ordering::Relaxed) {
+            log::info!("[CALL] screen disabled");
+            return;
+        }
+        let wanted = controls.rate.load();
+        if wanted.tier != plan.setting.tier {
+            let next = SendPlan::new(plan.full, plan.camera_fps, wanted);
+            match CameraEncoder::new(&next) {
+                Ok(fresh) => {
+                    encoder = fresh;
+                    clock.respace(next.sent_fps());
+                    plan = next;
+                    bytes.resize(plan.frame_len(), 0);
+                    countdown = 0;
+                    log::info!("[CALL] screen now sends {}", plan.describe());
+                }
+                Err(error) => log::warn!("[CALL] screen encoder could not restart: {error}"),
+            }
+        }
+        plan.setting.bitrate = wanted.bitrate;
+        encoder.set_bitrate(controls.rate.encoder_bitrate(wanted));
+
+        let send = countdown == 0;
+        let read = if send {
+            source.read(&mut bytes, plan.size)
+        } else {
+            source.skip()
+        };
+        let captured = match read {
+            crate::camera::Read::Frame(captured) => captured,
+            crate::camera::Read::Idle => continue,
+            crate::camera::Read::Ended => {
+                log::warn!("[CALL] screen stopped delivering frames");
+                return;
+            }
+        };
+        countdown = if send { plan.every - 1 } else { countdown.saturating_sub(1) };
+
+        if let Some(measured) = cadence.observe(captured) {
+            let next = SendPlan::new(plan.full, measured, plan.setting);
+            match CameraEncoder::new(&next) {
+                Ok(mut fresh) => {
+                    fresh.set_bitrate(encoder.wanted);
+                    encoder = fresh;
+                    clock.respace(next.sent_fps());
+                    plan = next;
+                    countdown = 0;
+                    log::info!(
+                        "[CALL] screen runs at {measured:.1} fps, sending {}",
+                        plan.describe()
+                    );
+                }
+                Err(error) => {
+                    log::warn!("[CALL] screen encoder could not restart: {error}")
+                }
+            }
+        }
+        if !send {
+            continue;
+        }
+
+        let (width, height) = plan.size;
+        let (luma_len, chroma_len) = (width * height, (width / 2) * (height / 2));
+        let luma = &bytes[..luma_len];
+        let chroma_u = &bytes[luma_len..luma_len + chroma_len];
+        let chroma_v = &bytes[luma_len + chroma_len..luma_len + 2 * chroma_len];
+        let planes = Yuv420 {
+            y: luma,
+            u: chroma_u,
+            v: chroma_v,
+            size: plan.size,
+        };
+        let resync_due = resync && resynced_at.is_none_or(|at| at.elapsed() >= RESYNC_GAP);
+        let encode = !resync || resync_due;
+        let keyframe = encode && (controls.keyframe.swap(false, Ordering::Relaxed) || resync_due);
+        if resync_due {
+            resynced_at = Some(Instant::now());
+        }
+        if encode {
+            match encoder.encode(&planes, keyframe) {
+                Ok(unit) => {
+                    controls.diag.counters.sent(&unit);
+                    controls.diag.sent.write(&unit);
+                    let len = unit.len();
+                    let captured_at =
+                        whatsapp_rust::wacore::time::Instant::now() - captured.elapsed();
+                    let frame = TimedVideoFrame::builder()
+                        .data(unit)
+                        .timestamp(clock.stamp(captured))
+                        .captured_at(captured_at)
+                        .build();
+                    match line.send(controls.id, frame, clock.last_us()) {
+                        Sent::Stopped => break,
+                        Sent::Full => {
+                            resync = true;
+                            controls.rate.note_queue_drop();
+                        }
+                        Sent::Queued => {
+                            controls.rate.note_sent(len);
+                            if keyframe {
+                                resync = false;
+                            }
+                        }
+                    }
+                }
+                Err(error) => log::warn!("[CALL] screen frame could not be encoded: {error}"),
+            }
+        }
+
+        let image = crate::video::rgb_image(
+            luma,
+            chroma_u,
+            chroma_v,
+            (width, width / 2, width / 2),
+            (width, height),
+            preview_size(plan.size),
+            // Screen frames arrive upright: no rotation to undo.
             0,
         );
         let _ = ticks.try_send(VideoTick::Local(Arc::new(image)));
