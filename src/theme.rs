@@ -941,7 +941,7 @@ fastframe_icons::icons! {
         Refresh => lucide "refresh-cw",
         RotateLeft => "rotate-ccw",
         RotateRight => "rotate-cw",
-        Screen => lucide "screen",
+        Screen => "screen",
         Reply => "reply",
         Search => lucide "search",
         Send => "send",
